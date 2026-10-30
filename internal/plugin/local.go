@@ -161,7 +161,7 @@ func (l *localServer) handle(r *http.Request) managementResponse {
 			return assetResponse(strings.TrimPrefix(r.URL.Path, "/"), "image/svg+xml")
 		}
 	}
-	if r.URL.Path == "/api/session" {
+	if r.URL.Path == "/api/session" && r.Method != http.MethodGet {
 		if r.Method != http.MethodPost {
 			return jsonResponse(405, map[string]string{"error": "Method not allowed."})
 		}
@@ -187,7 +187,7 @@ func (l *localServer) handle(r *http.Request) managementResponse {
 		}
 		return l.createSession(capability)
 	}
-	if r.URL.Path != "/api/state" && r.URL.Path != "/api/warmup" {
+	if r.URL.Path != "/api/session" && r.URL.Path != "/api/state" && r.URL.Path != "/api/warmup" {
 		return jsonResponse(404, map[string]string{"error": "Route not found."})
 	}
 	if !l.authorized(r.Header) {
@@ -195,6 +195,11 @@ func (l *localServer) handle(r *http.Request) managementResponse {
 	}
 	if r.Header.Get("Sec-Fetch-Site") == "cross-site" {
 		return jsonResponse(403, map[string]string{"error": "Cross-site requests are not accepted."})
+	}
+	if r.URL.Path == "/api/session" {
+		// A keepalive: authorization already extended the session, and any
+		// answer confirms that this plugin instance is still running.
+		return managementResponse{StatusCode: http.StatusNoContent, Headers: responseHeaders("application/json; charset=utf-8")}
 	}
 	if (r.URL.Path == "/api/state" && r.Method != http.MethodGet) ||
 		(r.URL.Path == "/api/warmup" && r.Method != http.MethodPost) {
@@ -232,11 +237,14 @@ func (l *localServer) authorized(headers http.Header) bool {
 	if l.closed {
 		return false
 	}
+	now := l.now()
 	expires, ok := l.sessions[hash]
-	if !ok || !expires.After(l.now()) {
+	if !ok || !expires.After(now) {
 		delete(l.sessions, hash)
 		return false
 	}
+	// Activity keeps an open page signed in; only idle sessions expire.
+	l.sessions[hash] = now.Add(sessionLifetime)
 	return true
 }
 

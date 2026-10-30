@@ -275,6 +275,7 @@ try {
 
     foreach ($asset in @(
         @{ Route = 'status'; File = 'index.html'; Type = 'text/html' },
+        @{ Route = 'reconnect'; File = 'bootstrap.html'; Type = 'text/html' },
         @{ Route = 'bootstrap.js'; File = 'bootstrap.js'; Type = 'text/javascript' },
         @{ Route = 'app.js'; File = 'app.js'; Type = 'text/javascript' },
         @{ Route = 'styles.css'; File = 'styles.css'; Type = 'text/css' },
@@ -317,6 +318,12 @@ try {
     Assert-Status (Invoke-SmokeRequest @localArguments -Path '/api/state' -Token $managementKey) 401 'Local state rejects the management key as a session'
     Assert-Status (Invoke-SmokeRequest @localArguments -Path '/api/warmup' -Method POST -Body '{}') 401 'Local warmup requires a session'
     Assert-Status (Invoke-SmokeRequest -RequestBase $localBase -Origin 'https://invalid.example' -Token $sessionToken -Path '/api/state') 403 'Local state rejects a foreign origin'
+    Assert-Status (Invoke-SmokeRequest @localArguments -Path '/api/session' -Token $launchCapability) 401 'Local keepalive rejects the launch capability'
+    $keepalive = Invoke-SmokeRequest @localArguments -Path '/api/session' -Token $sessionToken
+    Assert-Status $keepalive 204 'Local keepalive confirms an active session'
+    if ($keepalive.Body -or $keepalive.CacheControl -ne 'no-store') {
+        throw 'The local keepalive returned content or a cacheable response.'
+    }
     $localStateResponse = Invoke-SmokeRequest @localArguments -Path '/api/state' -Token $sessionToken
     Assert-Status $localStateResponse 200 'Local session can read state through the native host'
     $localState = $localStateResponse.Body | ConvertFrom-Json

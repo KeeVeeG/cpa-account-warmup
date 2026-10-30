@@ -125,7 +125,7 @@ func TestLaunchCapabilityDoesNotReadOrWarmAccounts(t *testing.T) {
 	if first == second {
 		t.Fatal("Opening another tab reused its session")
 	}
-	for _, path := range []string{"/status", "/bootstrap.js", "/app.js", "/styles.css", "/claude.svg", "/codex.svg", "/launch/wrong"} {
+	for _, path := range []string{"/status", "/reconnect", "/bootstrap.js", "/app.js", "/styles.css", "/claude.svg", "/codex.svg", "/launch/wrong"} {
 		response := server.management(managementRequest{Method: "GET", Path: ResourceBase + path})
 		if strings.Contains(string(response.Body), first) || strings.Contains(string(response.Body), server.local.launchPath) || response.Headers.Get("Location") != "" {
 			t.Fatal("A stable public resource disclosed a capability")
@@ -219,6 +219,40 @@ func TestSessionsExpireAndStayBounded(t *testing.T) {
 	}
 }
 
+func TestActivityExtendsSessionsAndLaunchCapabilityRenewsThem(t *testing.T) {
+	host := &testHost{}
+	server := registeredServer(t, host)
+	now := time.Now()
+	server.local.now = func() time.Time { return now }
+	token := sessionToken(t, server)
+	request := localRequest(server, "GET", "/api/state", token, "")
+	for range 3 {
+		now = now.Add(sessionLifetime - time.Second)
+		if !server.local.authorized(request.Header) {
+			t.Fatal("An active session expired")
+		}
+	}
+	for range 3 {
+		now = now.Add(sessionLifetime - time.Second)
+		response := server.local.handle(localRequest(server, "GET", "/api/session", token, ""))
+		if response.StatusCode != http.StatusNoContent || len(response.Body) != 0 {
+			t.Fatalf("Keepalive returned %d", response.StatusCode)
+		}
+	}
+	if host.calls != 0 {
+		t.Fatal("A keepalive called the native host")
+	}
+	now = now.Add(sessionLifetime)
+	if server.local.authorized(request.Header) {
+		t.Fatal("An idle session was accepted")
+	}
+	// The page keeps its launch capability and exchanges it again after inactivity.
+	request.Header.Set("Authorization", "Bearer "+sessionToken(t, server))
+	if !server.local.authorized(request.Header) {
+		t.Fatal("The launch capability did not renew an expired session")
+	}
+}
+
 func TestLaunchResourcesAreStaticAcrossInstancesAndDoNotChangeSessions(t *testing.T) {
 	firstHost, secondHost := &testHost{}, &testHost{}
 	first := registeredServer(t, firstHost)
@@ -258,7 +292,8 @@ func TestSessionExchangeRejectsUntrustedRequestsAndPreservesScopes(t *testing.T)
 		change func(*http.Request)
 		status int
 	}{
-		{"GET", func(r *http.Request) { r.Method = "GET" }, 405},
+		{"capability as keepalive", func(r *http.Request) { r.Method = "GET" }, 401},
+		{"PUT", func(r *http.Request) { r.Method = "PUT" }, 405},
 		{"missing origin", func(r *http.Request) { r.Header.Del("Origin") }, 403},
 		{"foreign origin", func(r *http.Request) { r.Header.Set("Origin", "https://example.com") }, 403},
 		{"duplicate origin", func(r *http.Request) { r.Header.Add("Origin", server.local.origin) }, 403},

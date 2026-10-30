@@ -18,7 +18,7 @@ import (
 )
 
 const ID = "cpa-account-warmup"
-const Version = "0.4.0"
+const Version = "0.4.1"
 const APIBase = "/v0/management/plugins/" + ID
 const ResourceBase = "/v0/resource/plugins/" + ID
 
@@ -147,6 +147,7 @@ func (s *Server) dispatch(method string, raw []byte) (any, error) {
 	case "management.register":
 		resources := []map[string]string{
 			{"Path": "/status"},
+			{"Path": "/reconnect"},
 			{"Path": "/bootstrap.js"},
 			{"Path": "/app.js"},
 			{"Path": "/styles.css"},
@@ -282,6 +283,9 @@ func (s *Server) management(req managementRequest) managementResponse {
 		switch req.Path {
 		case ResourceBase + "/status":
 			name, contentType = "index.html", "text/html; charset=utf-8"
+		case ResourceBase + "/reconnect":
+			// A stable address that leads an open page to the current instance.
+			name, contentType = "bootstrap.html", "text/html; charset=utf-8"
 		case ResourceBase + "/app.js":
 			name, contentType = "app.js", "text/javascript; charset=utf-8"
 		case ResourceBase + "/bootstrap.js":
@@ -358,7 +362,7 @@ func responseHeaders(contentType string) http.Header {
 		"Cache-Control":           {"no-store"},
 		"X-Content-Type-Options":  {"nosniff"},
 		"Referrer-Policy":         {"no-referrer"},
-		"Content-Security-Policy": {"default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'"},
+		"Content-Security-Policy": {"default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data: http://127.0.0.1:* http://localhost:* https://127.0.0.1:* https://localhost:*; base-uri 'none'; form-action 'none'"},
 	}
 }
 

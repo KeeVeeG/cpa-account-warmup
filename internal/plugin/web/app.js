@@ -2,19 +2,39 @@
 "use strict";
 
 (() => {
-  let bootstrapCapability = new URLSearchParams(window.location.hash.slice(1)).get(
-    "bootstrap",
-  );
-  if (window.location.hash) {
-    window.history.replaceState(
-      null,
-      "",
-      window.location.pathname + window.location.search,
-    );
-  }
+  // The launch capability stays in the fragment, which is never sent to a server.
+  // EasyCLIProxyAPI keeps this page alive and its reload and open-in-browser
+  // controls reuse the current URL, so the page must be able to sign in again.
+  const launchParams = new URLSearchParams(window.location.hash.slice(1));
+  const bootstrapCapability = (() => {
+    const value = launchParams.get("bootstrap");
+    return value && /^[a-f0-9]{64}$/.test(value) ? value : "";
+  })();
+  // A restarted plugin listens on a new port with a new capability. The core
+  // lists both, so a static page on the core origin can find the new address.
+  const coreOrigin = (() => {
+    const value = launchParams.get("core");
+    try {
+      const url = new URL(value);
+      // Matches the loopback image sources allowed by the content policy.
+      const loopback =
+        url.hostname === "127.0.0.1" || url.hostname === "localhost";
+      return /^https?:$/.test(url.protocol) && loopback && url.origin === value
+        ? value
+        : "";
+    } catch {
+      return "";
+    }
+  })();
   const API_BASE = "/api";
   const OPEN_FROM_PLUGINS =
     "Open Account Warmup from Plugins in EasyCLIProxyAPI.";
+  const RESTARTED =
+    "Account Warmup was restarted. Open it again from Plugins in EasyCLIProxyAPI.";
+  const UNREACHABLE =
+    "Account Warmup is not responding. If CLIProxyAPI or the plugin restarted, open it again from Plugins.";
+  const STALE_AFTER = 60_000;
+  const HEARTBEAT_INTERVAL = 30_000;
   const PROVIDERS = ["claude", "codex"];
   const RESULT_STATUSES = new Set(["success", "error", "skipped", "uncertain"]);
   const STATUS_LABELS = {
@@ -44,6 +64,8 @@
     sessionToken: "",
     connected: false,
     loading: false,
+    reconnecting: false,
+    refreshedAt: 0,
     provider: "claude",
     session: 0,
     accounts: [],
@@ -54,9 +76,11 @@
   };
 
   class APIError extends Error {
-    constructor(message, status = 0) {
+    constructor(message, status = 0, restarted = false) {
       super(message);
       this.status = status;
+      // Set when this plugin instance is gone, so no retry here can succeed.
+      this.restarted = restarted;
     }
   }
 
@@ -89,7 +113,54 @@
     );
   }
 
-  async function api(path, body) {
+  let sessionRequest = null;
+
+  // Concurrent callers share one exchange so they do not evict each other's sessions.
+  function openSession() {
+    sessionRequest ??= exchangeCapability().finally(() => {
+      sessionRequest = null;
+    });
+    return sessionRequest;
+  }
+
+  async function exchangeCapability() {
+    if (!bootstrapCapability) throw new APIError(OPEN_FROM_PLUGINS, 401);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 15_000);
+    let response;
+    let data = null;
+    try {
+      response = await fetch(API_BASE + "/session", {
+        method: "POST",
+        credentials: "omit",
+        cache: "no-store",
+        redirect: "error",
+        signal: controller.signal,
+        headers: {
+          Accept: "application/json",
+          Authorization: `Bearer ${bootstrapCapability}`,
+        },
+      });
+      if (response.ok) data = await response.json();
+    } catch {
+      throw new APIError(UNREACHABLE, 0, !controller.signal.aborted);
+    } finally {
+      clearTimeout(timer);
+    }
+    // A running plugin always accepts its own launch capability.
+    if (response.status === 401) throw new APIError(RESTARTED, 401, true);
+    if (
+      typeof data?.session_token !== "string" ||
+      !/^[a-f0-9]{64}$/.test(data.session_token)
+    )
+      throw new APIError(
+        "Could not sign in to Account Warmup. Try again.",
+        response.status,
+      );
+    state.sessionToken = data.session_token;
+  }
+
+  async function send(path, body, token) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), body ? 120_000 : 15_000);
     try {
@@ -101,40 +172,23 @@
         signal: controller.signal,
         headers: {
           Accept: "application/json",
-          Authorization: `Bearer ${state.sessionToken}`,
+          Authorization: `Bearer ${token}`,
           ...(body ? { "Content-Type": "application/json" } : {}),
         },
         ...(body ? { body: JSON.stringify(body) } : {}),
       });
-      let data;
+      let data = null;
       try {
-        data = await response.json();
+        if (response.status !== 204) data = await response.json();
       } catch (error) {
         if (controller.signal.aborted) throw error;
-        throw new APIError(
-          "The proxy returned an unreadable response.",
-          response.status,
-        );
+        if (response.ok)
+          throw new APIError(
+            "The proxy returned an unreadable response.",
+            response.status,
+          );
       }
-      if (!response.ok) {
-        // A structured warmup result is authoritative even when its HTTP status is an error.
-        if (
-          body &&
-          response.status !== 401 &&
-          response.status !== 403 &&
-          data?.auth_id === body.auth_id &&
-          RESULT_STATUSES.has(data.status)
-        )
-          return data;
-        const detail =
-          typeof data?.error === "string"
-            ? data.error
-            : typeof data?.message === "string"
-              ? data.message
-              : `Request failed (HTTP ${response.status}).`;
-        throw new APIError(detail, response.status);
-      }
-      return data;
+      return { response, data };
     } catch (error) {
       if (error instanceof APIError) throw error;
       if (controller.signal.aborted) {
@@ -144,14 +198,49 @@
             : "Loading accounts timed out. Check that CLIProxyAPI is running and try again.",
         );
       }
-      throw new APIError(
-        body
-          ? "The connection was interrupted. The request may have reached the provider; the plugin will not retry it automatically."
-          : "Unable to connect to the proxy. Reopen Account Warmup from Plugins.",
-      );
+      // A failed POST may have reached the provider, so only reads are treated
+      // as proof that the plugin stopped.
+      if (body)
+        throw new APIError(
+          "The connection was interrupted. The request may have reached the provider; the plugin will not retry it automatically.",
+        );
+      throw new APIError(UNREACHABLE, 0, true);
     } finally {
       clearTimeout(timer);
     }
+  }
+
+  async function api(path, body) {
+    if (!state.sessionToken) await openSession();
+    const token = state.sessionToken;
+    let { response, data } = await send(path, body, token);
+    // Sessions end after inactivity. The server checks them before doing any
+    // work, so a rejected request is repeated once with a fresh session.
+    if (response.status === 401) {
+      // A concurrent request may already have replaced the expired session.
+      if (state.sessionToken === token) state.sessionToken = "";
+      if (!state.sessionToken) await openSession();
+      ({ response, data } = await send(path, body, state.sessionToken));
+    }
+    if (!response.ok) {
+      // A structured warmup result is authoritative even when its HTTP status is an error.
+      if (
+        body &&
+        response.status !== 401 &&
+        response.status !== 403 &&
+        data?.auth_id === body.auth_id &&
+        RESULT_STATUSES.has(data.status)
+      )
+        return data;
+      const detail =
+        typeof data?.error === "string"
+          ? data.error
+          : typeof data?.message === "string"
+            ? data.message
+            : `Request failed (HTTP ${response.status}).`;
+      throw new APIError(detail, response.status);
+    }
+    return data;
   }
 
   function invalidateConnection(message) {
@@ -164,6 +253,64 @@
     }
     showNotice(message);
     render();
+  }
+
+  // The core serves plugin resources only while the plugin is registered.
+  // Images load across origins without CORS, so the icon shows when it is back.
+  function pluginServedByCore() {
+    return new Promise((resolve) => {
+      const image = new Image();
+      const finish = (served) => {
+        clearTimeout(timer);
+        image.onload = image.onerror = null;
+        resolve(served);
+      };
+      const timer = setTimeout(() => finish(false), 5_000);
+      image.onload = () => finish(true);
+      image.onerror = () => finish(false);
+      image.src = `${coreOrigin}/v0/resource/plugins/cpa-account-warmup/claude.svg?probe=${Date.now()}`;
+    });
+  }
+
+  // Waits until the plugin is back, then lets the reconnect page on the core
+  // origin open its current address. Running warmups finish first.
+  async function reconnect() {
+    if (state.reconnecting) return;
+    state.reconnecting = true;
+    state.session += 1;
+    state.sessionToken = "";
+    state.loading = false;
+    showNotice();
+    render();
+    for (let attempt = 0; ; attempt += 1) {
+      if (!isActive() && (await pluginServedByCore())) {
+        window.location.replace(
+          `${coreOrigin}/v0/resource/plugins/cpa-account-warmup/reconnect#port=${window.location.port}`,
+        );
+        return;
+      }
+      await new Promise((resolve) =>
+        setTimeout(resolve, Math.min(1_000 * 2 ** attempt, 5_000)),
+      );
+    }
+  }
+
+  // Keeps the session alive and notices a restarted plugin while the page is shown.
+  async function heartbeat() {
+    if (
+      !bootstrapCapability ||
+      document.hidden ||
+      state.loading ||
+      state.reconnecting ||
+      isActive()
+    )
+      return;
+    if (!state.connected) return loadState();
+    try {
+      await api("/session");
+    } catch (error) {
+      if (error.restarted && coreOrigin) void reconnect();
+    }
   }
 
   function normalizeAccounts(accounts) {
@@ -186,7 +333,7 @@
   }
 
   async function loadState() {
-    if (state.loading || isActive()) return;
+    if (state.loading || state.reconnecting || isActive()) return;
     const session = state.session;
     state.loading = true;
     showNotice();
@@ -219,14 +366,16 @@
         }
       }
       state.connected = true;
+      state.refreshedAt = Date.now();
       $("#last-refreshed").textContent =
         `Updated ${new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`;
     } catch (error) {
       if (session !== state.session) return;
-      if (error.status === 401 || error.status === 403)
-        invalidateConnection(
-          "Session expired. Reopen Account Warmup from Plugins.",
-        );
+      if (error.restarted && coreOrigin) {
+        void reconnect();
+        return;
+      }
+      if (error.status === 401) invalidateConnection(error.message);
       else showNotice(error.message || "Unable to load accounts.");
     } finally {
       if (session === state.session) {
@@ -276,7 +425,8 @@
     const selected = selectedAccounts(provider);
     const run = state.runs[provider];
     const busy = run?.active === true;
-    const enabled = state.connected && !state.loading && !busy;
+    const enabled =
+      state.connected && !state.loading && !state.reconnecting && !busy;
     $(".account-count", tabs[provider]).textContent = String(accounts.length);
     tabs[provider].dataset.running = String(busy);
     tabs[provider].setAttribute(
@@ -389,14 +539,22 @@
     $("#account-summary").textContent = state.connected
       ? `${state.accounts.length} account${state.accounts.length === 1 ? "" : "s"}`
       : "Account Warmup";
-    $("#connection-dot").classList.toggle("connected", state.connected);
-    $("#connection-label").textContent = state.loading
-      ? "Loading…"
-      : state.connected
-        ? "Connected"
-        : "Not connected";
+    $("#connection-dot").classList.toggle(
+      "connected",
+      state.connected && !state.reconnecting,
+    );
+    $("#connection-label").textContent = state.reconnecting
+      ? "Reconnecting…"
+      : state.loading
+        ? "Loading…"
+        : state.connected
+          ? "Connected"
+          : "Not connected";
     $("#refresh-button").disabled =
-      !state.sessionToken || state.loading || isActive();
+      !bootstrapCapability ||
+      state.loading ||
+      state.reconnecting ||
+      isActive();
     for (const provider of PROVIDERS) renderCard(provider);
   }
 
@@ -413,7 +571,12 @@
   }
 
   async function warmup(provider) {
-    if (!state.connected || state.loading || state.runs[provider]?.active)
+    if (
+      !state.connected ||
+      state.loading ||
+      state.reconnecting ||
+      state.runs[provider]?.active
+    )
       return;
     const accounts = selectedAccounts(provider);
     if (!accounts.length) return;
@@ -462,7 +625,7 @@
               "The proxy returned an unexpected result. The request may have completed; check before trying again.",
             );
         } catch (error) {
-          const authFailure = error.status === 401 || error.status === 403;
+          const authFailure = error.status === 401;
           const rejected = error.status >= 400 && error.status < 500;
           result = {
             auth_id: account.id,
@@ -473,10 +636,8 @@
               "No result was received. Check the account before trying again.",
           };
           run.stop = true;
-          if (authFailure)
-            invalidateConnection(
-              "Session expired. Reopen Account Warmup from Plugins.",
-            );
+          run.failed = true;
+          if (authFailure) invalidateConnection(result.message);
           else
             showNotice(
               `${providerName(provider)} warmup stopped: ${result.message}`,
@@ -505,6 +666,8 @@
       ];
       run.summary = `${run.completed < run.total ? "Stopped" : "Finished"} · ${counts.join(" · ")}`;
       render();
+      // A failed request can mean that the plugin restarted during the run.
+      if (run.failed) void heartbeat();
     }
   }
 
@@ -552,43 +715,17 @@
       event.returnValue = "";
     }
   });
-  async function connect() {
-    if (!bootstrapCapability || !/^[a-f0-9]{64}$/.test(bootstrapCapability)) {
-      bootstrapCapability = "";
-      showNotice(OPEN_FROM_PLUGINS);
-      render();
-      return;
-    }
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 15_000);
-    try {
-      const request = fetch(API_BASE + "/session", {
-        method: "POST",
-        credentials: "omit",
-        cache: "no-store",
-        redirect: "error",
-        signal: controller.signal,
-        headers: {
-          Accept: "application/json",
-          Authorization: `Bearer ${bootstrapCapability}`,
-        },
-      });
-      bootstrapCapability = "";
-      const response = await request;
-      if (!response.ok) throw new Error("Session exchange failed");
-      const data = await response.json();
-      if (typeof data?.session_token !== "string" || !/^[a-f0-9]{64}$/.test(data.session_token)) {
-        throw new Error("Invalid session");
-      }
-      state.sessionToken = data.session_token;
-      await loadState();
-    } catch {
-      bootstrapCapability = "";
-      showNotice(OPEN_FROM_PLUGINS);
-      render();
-    } finally {
-      clearTimeout(timer);
-    }
+  // EasyCLIProxyAPI hides this page instead of closing it. Refresh stale data on return.
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState !== "visible") return;
+    if (bootstrapCapability && Date.now() - state.refreshedAt >= STALE_AFTER)
+      void loadState();
+    else void heartbeat();
+  });
+  setInterval(() => void heartbeat(), HEARTBEAT_INTERVAL);
+  if (bootstrapCapability) void loadState();
+  else {
+    showNotice(OPEN_FROM_PLUGINS);
+    render();
   }
-  void connect();
 })();
