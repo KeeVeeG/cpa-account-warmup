@@ -97,20 +97,24 @@ jobs:
         if: runner.os != 'Windows'
         shell: bash
         run: bash ./scripts/build.sh
-      - name: Load packaged plugin in CLIProxyAPI 8.0.27
+      - name: Load packaged plugin in CLIProxyAPI 8.0.27 and 8.0.48
         shell: pwsh
         run: |
-          $core = ./scripts/download-core.ps1 -OperatingSystem $env:GOOS -Architecture $env:GOARCH -Destination (Join-Path $env:RUNNER_TEMP 'core')
           $archives = @(Get-ChildItem -LiteralPath dist -Filter "*_$($env:GOOS)_$($env:GOARCH).zip" -File)
           if ($archives.Count -ne 1) { throw 'Expected exactly one plugin archive for this platform.' }
           $packageDirectory = Join-Path $env:RUNNER_TEMP 'plugin-package'
           Expand-Archive -LiteralPath $archives[0].FullName -DestinationPath $packageDirectory
           $libraries = @(Get-ChildItem -LiteralPath $packageDirectory -File | Where-Object { $_.Name -match '^cpa-account-warmup\.(dll|so|dylib)$' })
           if ($libraries.Count -ne 1) { throw 'Expected exactly one plugin library at the archive root.' }
-          ./scripts/smoke.ps1 -CorePath $core -LibraryPath $libraries[0].FullName
-          ./scripts/smoke.ps1 -CorePath $core -LibraryPath $libraries[0].FullName -RecordUsage
-          if ($env:GOOS -eq 'darwin' -and $env:GOARCH -eq 'amd64') {
-            ./scripts/smoke.ps1 -CorePath $core -LibraryPath $libraries[0].FullName -StopHelper
+          # The oldest supported core and the one current EasyCLIProxyAPI installs.
+          foreach ($version in @('8.0.27', '8.0.48')) {
+            Write-Host "Testing with CLIProxyAPI $version"
+            $core = ./scripts/download-core.ps1 -OperatingSystem $env:GOOS -Architecture $env:GOARCH -Version $version -Destination (Join-Path $env:RUNNER_TEMP "core-$version")
+            ./scripts/smoke.ps1 -CorePath $core -LibraryPath $libraries[0].FullName
+            ./scripts/smoke.ps1 -CorePath $core -LibraryPath $libraries[0].FullName -RecordUsage
+            if ($env:GOOS -eq 'darwin' -and $env:GOARCH -eq 'amd64') {
+              ./scripts/smoke.ps1 -CorePath $core -LibraryPath $libraries[0].FullName -StopHelper
+            }
           }
       - name: Retain native smoke logs
         if: always()

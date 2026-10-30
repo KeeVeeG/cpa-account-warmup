@@ -6,7 +6,11 @@ Defaults: `claude-haiku-5-5` with thinking disabled and `gpt-6-luna` with low re
 
 ## Install
 
-Requires a local CLIProxyAPI **8.0.27+** core with native plugin support. Tested against 8.0.27. Prebuilt packages require Windows 10+, macOS 15+, or Linux with glibc 2.34+.
+Requires a local CLIProxyAPI **8.0.27+** core with native plugin support. Tested against 8.0.27 and 8.0.48. Prebuilt packages require Windows 10+, macOS 15+, or Linux with glibc 2.34+.
+
+Install **Account Warmup** from the plugin store in **Plugins** in EasyCLIProxyAPI. New releases appear there as updates; use **Check update** on the plugin card. Open the page from the sidebar or the plugin card, select accounts, and press the provider's button. The page signs in automatically; no Management Key is needed.
+
+### Manual install
 
 1. Download the ZIP for your OS and architecture from [Releases](https://github.com/KeeVeeG/cpa-account-warmup/releases/latest), then stop the core in EasyCLIProxyAPI.
 2. Copy the library into the core's plugin directory. On Windows x64: `cpa-core/plugins/windows/amd64/cpa-account-warmup.dll`. Keep this filename without a version suffix.
@@ -23,9 +27,8 @@ Requires a local CLIProxyAPI **8.0.27+** core with native plugin support. Tested
    ```
 
 4. Start the core and open **Plugins → Account Warmup**.
-5. Select accounts and press the provider's button. Opening the page from Plugins signs it in automatically; no Management Key is needed.
 
-The interface follows the app's light or dark theme and uses a temporary loopback session limited to this plugin. Reopen it from Plugins if the session expires. EasyCLIProxyAPI itself does not need to be modified.
+The interface follows the app's light or dark theme and uses a loopback session limited to this plugin. The page renews the session on its own, keeps working with the app's reload and open-in-browser controls, and reconnects automatically after the core or the plugin restarts. EasyCLIProxyAPI itself does not need to be modified.
 
 To include warmups in Usage history, set `record_usage: true` only if the core requires an API Access key. It is off by default. The plugin uses one-use tokens and does not store an API key. If the core uses a different port, set `core_url` in the plugin settings (default `http://127.0.0.1:8317`).
 
