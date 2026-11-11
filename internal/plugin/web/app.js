@@ -295,7 +295,7 @@
     }
   }
 
-  // Keeps the session alive and notices a restarted plugin while the page is shown.
+  // Keeps the session and account availability current while the page is shown.
   async function heartbeat() {
     if (
       !bootstrapCapability ||
@@ -306,8 +306,16 @@
     )
       return;
     if (!state.connected) return loadState();
+    const session = state.session;
     try {
       await api("/session");
+      if (
+        session === state.session &&
+        state.connected &&
+        !document.hidden &&
+        Date.now() - state.refreshedAt >= STALE_AFTER
+      )
+        await loadState();
     } catch (error) {
       if (error.restarted && coreOrigin) void reconnect();
     }
@@ -715,12 +723,10 @@
       event.returnValue = "";
     }
   });
-  // EasyCLIProxyAPI hides this page instead of closing it. Refresh stale data on return.
+  // EasyCLIProxyAPI hides this page instead of closing it. Reload availability on return.
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState !== "visible") return;
-    if (bootstrapCapability && Date.now() - state.refreshedAt >= STALE_AFTER)
-      void loadState();
-    else void heartbeat();
+    if (bootstrapCapability) void loadState();
   });
   setInterval(() => void heartbeat(), HEARTBEAT_INTERVAL);
   if (bootstrapCapability) void loadState();

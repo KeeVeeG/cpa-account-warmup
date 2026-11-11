@@ -18,7 +18,7 @@ import (
 )
 
 const ID = "cpa-account-warmup"
-const Version = "0.4.1"
+const Version = "0.4.2"
 const APIBase = "/v0/management/plugins/" + ID
 const ResourceBase = "/v0/resource/plugins/" + ID
 
